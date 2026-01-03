@@ -1,0 +1,100 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::cell::UnsafeCell;
+use std::hint;
+use std::thread;
+use std::time::Duration;
+
+#[repr(align(128))]
+struct Slot<T> {
+    sequence: AtomicU64,
+    data: UnsafeCell<T>,
+}
+
+pub struct RustSafeDMA<T, const SIZE: usize> {
+    buffer: Box<[Slot<T>]>,
+    mask: usize,
+    #[allow(dead_code)]
+    padding_1: [u64; 8], 
+    write_idx: AtomicU64,
+    padding_2: [u64; 8],
+    read_idx: AtomicU64,
+}
+
+unsafe impl<T: Send, const SIZE: usize> Sync for RustSafeDMA<T, SIZE> {}
+
+impl<T: Default + Copy, const SIZE: usize> RustSafeDMA<T, SIZE> {
+    pub fn new() -> Self {
+        assert!(SIZE.is_power_of_two(), "Configuration Error: SIZE must be a power of 2");
+        
+        let mut buffer = Vec::with_capacity(SIZE);
+        for i in 0..SIZE {
+            buffer.push(Slot {
+                sequence: AtomicU64::new(i as u64),
+                data: UnsafeCell::new(T::default()),
+            });
+        }
+        
+        Self {
+            buffer: buffer.into_boxed_slice(),
+            mask: SIZE - 1,
+            padding_1: [0; 8],
+            write_idx: AtomicU64::new(0),
+            padding_2: [0; 8],
+            read_idx: AtomicU64::new(0),
+        }
+    }
+
+    /// v7 Fixed: Multi-Stage Waiting to prevent Energy Drain.
+    pub fn write(&self, data: T) -> Result<(), String> {
+        let mut pos = self.write_idx.load(Ordering::Relaxed);
+        let mut attempts: u32 = 0;
+
+        loop {
+            let slot = &self.buffer[pos as usize & self.mask];
+            let seq = slot.sequence.load(Ordering::Acquire);
+            let diff = seq.wrapping_sub(pos) as i64;
+
+            if diff == 0 {
+                if self.write_idx.compare_exchange(pos, pos.wrapping_add(1), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                    unsafe { std::ptr::write_volatile(slot.data.get(), data); }
+                    slot.sequence.store(pos.wrapping_add(1), Ordering::Release);
+                    return Ok(());
+                }
+            } else if diff < 0 {
+                // Buffer Full: Strategy based on urgency
+                if attempts > 500 { return Err("DMA Timeout: Buffer Overflow".into()); }
+            }
+
+            // Stage-based Smart Spinning (v7 Improvement)
+            attempts += 1;
+            match attempts {
+                0..=64 => hint::spin_loop(),           // Ultra-low latency stage
+                65..=200 => thread::yield_now(),       // Light contention stage
+                _ => thread::sleep(Duration::from_nanos(1)), // Extreme congestion / Power save
+            }
+            pos = self.write_idx.load(Ordering::Relaxed);
+        }
+    }
+
+    /// v7 Fixed: Atomic Read with Sequence reset and Memory Fencing.
+    pub fn read(&self) -> Option<T> {
+        let mut pos = self.read_idx.load(Ordering::Relaxed);
+
+        loop {
+            let slot = &self.buffer[pos as usize & self.mask];
+            let seq = slot.sequence.load(Ordering::Acquire);
+            let diff = seq.wrapping_sub(pos.wrapping_add(1)) as i64;
+
+            if diff == 0 {
+                if self.read_idx.compare_exchange(pos, pos.wrapping_add(1), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                    let val = unsafe { std::ptr::read_volatile(slot.data.get()) };
+                    slot.sequence.store(pos.wrapping_add(self.mask as u64).wrapping_add(1), Ordering::Release);
+                    return Some(val);
+                }
+            } else if diff < 0 {
+                return None; 
+            }
+            pos = self.read_idx.load(Ordering::Relaxed);
+        }
+    }
+}
